@@ -5,21 +5,33 @@ on: pull_request
 permissions:
   contents: read
   pull-requests: write
-  checks: write
 jobs:
   review:
     runs-on: ubuntu-latest
+    # Pull requests from forks get no secrets, so the review cannot run there.
     if: github.event.pull_request.head.repo.fork == false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
-      - uses: actions/setup-node@v4
+          # The steps below run tools on the pull request's code; do not
+          # leave the token in .git/config for them.
+          persist-credentials: false
+      # The ESLint step uses the project's own ESLint install. Lifecycle
+      # scripts stay off: the dependencies come from the pull request.
+      # Drop these two steps if you do not use ESLint.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 20
-      # npm ci is required so the .secure-review.yml's
-      # node_modules/secure-review/skills/... paths resolve in the runner.
-      - run: npm ci
+      - run: npm ci --ignore-scripts
+      # Semgrep is a Python tool; install it so the Layer 2 SAST pack
+      # (p/javascript, p/typescript, p/nodejs, p/owasp-top-ten) can run.
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.11'
+      - run: pip install semgrep
+      # v1 follows the newest 1.x release. To pin an exact version, replace it
+      # with the commit SHA of a release: https://github.com/fonCki/secure-review/releases
       - uses: fonCki/secure-review@v1
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}

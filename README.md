@@ -33,12 +33,12 @@ The design is grounded in recent LLM-security research showing that (1) SAST alo
 ## Requirements
 
 - **Node.js >= 20** (enforced by `package.json` engines field).
-- **At least one provider configured** for any AI-backed mode. API mode requires an API key for that provider (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GOOGLE_API_KEY`); CLI mode (`ANTHROPIC_MODE=cli` / `GOOGLE_MODE=cli`) needs the `claude`/`gemini` binary on PATH but no API key. `scan` and `estimate` work with no keys at all.
+- **At least one provider configured** for any AI-backed mode. API mode requires an API key for that provider (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or `GOOGLE_API_KEY`); CLI mode (`ANTHROPIC_MODE=cli` / `GOOGLE_MODE=cli`) needs the `claude`/`gemini` binary on PATH, logged in, but no API key. `scan` and `estimate` work with no keys at all. Missing keys and skill files are reported together before anything runs.
 - **`git`** is required for diff-based modes (`--since`, `pr` mode PR diff filtering, GitHub Action checkouts).
-- **`npm ci`** (used in the GitHub Action quick-start) requires a committed `package-lock.json` in the consumer repo. Use `npm install` instead if your repo doesn't ship one.
+- **`npm ci --ignore-scripts`** (used in the GitHub Action quick-start, only so the ESLint layer can find your project's ESLint) requires a committed `package-lock.json` in the consumer repo. Drop the step if you do not use ESLint. `npm audit` needs the lockfile too: without one it is reported as skipped, not as clean.
 - **Outbound HTTPS to provider APIs** for AI-backed modes — `api.anthropic.com`, `api.openai.com`, `generativelanguage.googleapis.com`. CI runners with egress restrictions need these allow-listed.
-- **Semgrep** (optional but recommended): install separately to enable the Semgrep SAST layer — `pip install semgrep` or `brew install semgrep`. Without it the Semgrep layer silently degrades to `available: false` and only ESLint + npm audit run.
-- **ESLint v9+ flat config** (optional): required in the target project for the ESLint layer to find any rules. Older `.eslintrc.*` configs are not picked up.
+- **Semgrep** (optional but recommended): install separately to enable the Semgrep SAST layer — `pip install semgrep` or `brew install semgrep`. Without it the Semgrep layer is reported as skipped (`not installed`) and only ESLint + npm audit run.
+- **ESLint v9+ flat config** (optional): required in the target project for the ESLint layer to find any rules. Older `.eslintrc.*` configs are not picked up. ESLint runs from the directory that holds the config and uses that project's own ESLint install. Running it executes the project's config — see [Security notes](#security-notes).
 - **`claude` / `gemini` CLI binaries on PATH** (optional): required only if you set `ANTHROPIC_MODE=cli` or `GOOGLE_MODE=cli` to route through a local subscription instead of the API. The default mode is `api`, which uses HTTP and does not need the CLIs.
 - **`gh` CLI** (optional): required for `secure-review setup-secrets` and for the GitHub Action quick-start. Not needed for local CLI use.
 - **`pr` mode is GitHub-Actions-only** — it requires `GITHUB_EVENT_PATH` and `GITHUB_TOKEN` to be set by the runner (both are injected automatically inside `actions/checkout`-based workflows). Use `review` mode for local testing; running `secure-review pr` from your laptop will fail.
@@ -46,14 +46,16 @@ The design is grounded in recent LLM-security research showing that (1) SAST alo
 ## Quick start — CLI
 
 ```bash
-npm install --save-dev secure-review
+npm install --save-dev secure-review   # optional — `npx secure-review ...` works without it
 npx secure-review init        # interactive scaffold: .secure-review.yml + .env or .env.example
 # if init created .env.example: cp .env.example .env
 # edit .env — paste your API keys
 npx secure-review review ./src
 ```
 
-`.env` in the current directory is auto-loaded — no `source .env` needed.
+`.env` in the current directory is auto-loaded — no `source .env` needed. Only the variables the tool itself reads are taken from it (see [Environment](#environment)).
+
+The generated config points its `skill:` entries at `node_modules/secure-review/skills/…`. If the package is not installed in the project (plain `npx`, or the GitHub Action), those paths fall back to the skills shipped with the tool, so the config works either way. Copy a skill into your repo and change the path when you want to edit it.
 
 `init` asks interactive prompts (yes/no flags for which providers and SAST tools to enable, provider/model choices for the writer, max iterations for the fix loop, and a 3-way choice for GitHub Action mode) and drops a working config + env file. Use `--yes` to skip the prompts and accept all defaults; that non-interactive path writes `.env.example`, so copy it to `.env` and fill in the keys before running an AI-backed mode.
 
@@ -91,17 +93,23 @@ on: pull_request
 permissions:
   contents: read
   pull-requests: write
-  checks: write
 jobs:
   review:
     runs-on: ubuntu-latest
     if: github.event.pull_request.head.repo.fork == false
     steps:
-      - uses: actions/checkout@v4
-        with: { fetch-depth: 0 }
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      # Only needed for the ESLint layer (it uses your project's own ESLint).
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with: { node-version: 20 }
-      - run: npm ci
+      - run: npm ci --ignore-scripts
+      # Only needed for the Semgrep layer.
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with: { python-version: '3.11' }
+      - run: pip install semgrep
       - uses: fonCki/secure-review@v1
         env:
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -109,6 +117,8 @@ jobs:
           GOOGLE_API_KEY:    ${{ secrets.GOOGLE_API_KEY }}
           GITHUB_TOKEN:      ${{ secrets.GITHUB_TOKEN }}
 ```
+
+This is what `secure-review init` writes. The job needs two permissions only: read the code, write the review. Third-party actions are pinned to a commit; `fonCki/secure-review@v1` follows the newest 1.x release — replace `v1` with the commit SHA of a [release](https://github.com/fonCki/secure-review/releases) if you want that pinned too.
 
 Open a PR — a single review is posted, with inline comments for findings that land on GitHub-commentable diff lines and summary text for changed-file findings outside those lines.
 
@@ -209,6 +219,23 @@ GOOGLE_MODE=api           # api | cli
 GITHUB_TOKEN=...
 ```
 
+The variables above, plus `CLAUDE_CLI_BIN` / `GEMINI_CLI_BIN`, are the only ones read from `.env`. Anything else in the file is ignored (`NODE_OPTIONS`, proxy and `*_BASE_URL` settings with a warning), a CLI binary may not be a relative path, and inside GitHub Actions the file is not read at all. Export such variables in your shell if you need them.
+
+One switch is read from the real environment only:
+
+| Variable | Effect |
+|---|---|
+| `SECURE_REVIEW_SKIP_ESLINT=1` | Leave the ESLint layer out, whatever the config says. Use it when the code under review is not yours to trust. |
+
+### Security notes
+
+The tool reads code you may not trust (a pull request, a cloned repository). What that code can and cannot reach:
+
+- **ESLint runs the reviewed project's code.** An `eslint.config.js` is JavaScript, and so are the plugins it imports. With an ESLint flat config in the project and ESLint installed, the ESLint layer executes them with your user's rights. The provider keys and `GITHUB_TOKEN` are removed from that process's environment, but on Linux a process can still read its parent's environment, so treat this as code execution, not as a sandbox. For code you do not trust, set `SECURE_REVIEW_SKIP_ESLINT=1` (or run in a throwaway container). Semgrep does not execute project code. `npm audit` reads the project's `.npmrc`, which can point it at another registry, and gets no secrets either.
+- **Model CLIs (`*_MODE=cli`).** The Claude CLI is started with its tools, MCP servers and skills switched off (`--tools "" --strict-mcp-config --disable-slash-commands`) and in an empty scratch directory, so a prompt injection hidden in the reviewed code has nothing to act with. It runs with `--bare` first, which only authenticates with `ANTHROPIC_API_KEY`; when that reports "not logged in" it is run again without `--bare` so the CLI's own login is used. The Gemini CLI offers no flag to switch its tools off, so they stay available to the model while it reads the code, and it runs in the current directory. Prefer `GOOGLE_MODE=api` for code you do not trust.
+- **Writer (fix mode)** only writes files that were read for the review or named in a finding, inside the scan root, and never `.env*`, `.git/` or `.github/`.
+- **GitHub Action.** Pull requests from forks are skipped. The generated workflow gives the job `contents: read` and `pull-requests: write`, and does not leave the checkout token on disk.
+
 ## Modes
 
 > Each mode below is the friendly summary. For the full per-step pseudo-code, see [WORKFLOW.md](WORKFLOW.md).
@@ -220,6 +247,12 @@ secure-review scan ./src
 ```
 
 Runs Semgrep, then ESLint, then npm audit, and normalizes their output to the same `Finding` schema the AI reviewers use. No LLM calls, no API keys required. Cheapest pre-commit triage.
+
+Prints one JSON document to stdout (also under `--quiet`), so it can be piped: per-tool status (`ran`, `count`, and an `error` that says why a tool was skipped — not installed, no lockfile, disabled in config), `totalFindings`, and the `findings` themselves.
+
+```bash
+secure-review scan ./src | jq '.findings[] | select(.severity == "HIGH") | .file + ":" + (.lineStart|tostring) + " " + .title'
+```
 
 ### `review` — multi-model parallel one-shot
 
@@ -261,7 +294,7 @@ The writer is **always the same model**; the verifier rotates. This prevents the
 - **Pre-run cost estimate** — before any model call, print a token-cost projection per model (point + ±30% band) and (in interactive shells) prompt for confirmation. `--yes` skips the prompt; `--no-estimate` skips the preview entirely. In CI / non-TTY contexts the estimate is printed but the run proceeds without prompting (`gates.max_cost_usd` remains the budget contract). Standalone preview: `secure-review estimate ./src --mode fix`.
 - **Run caps** — `gates.max_cost_usd` and `gates.max_wall_time_minutes` stop runaway fix loops. For one-off longer runs, use `secure-review fix ... --max-wall-time-minutes 60` instead of editing YAML.
 - **Baseline / FP suppression** — findings whose fingerprint matches `.secure-review-baseline.json` are filtered before the writer ever sees them and never appear in the `remaining` set, so the loop spends only on net-new issues.
-- **Stable finding IDs across iterations** — every finding is assigned a session-scoped `S-NNN` keyed on `{file, line-bucket, cwe-or-title-prefix}`. The same bug (same CWE) keeps the same ID even when the verifier rephrases the title, so the per-iteration `resolved` and `introduced` deltas in the report reflect actual writer effects, not relabeling.
+- **Stable finding IDs across iterations** — every finding is assigned a session-scoped `S-NNN` keyed on `{file, line-bucket, cwe-or-title-prefix}`. The same bug (same CWE) keeps the same ID even when the verifier rephrases the title, so the per-iteration `resolved` and `introduced` deltas in the report reflect actual writer effects, not relabeling. A finding that an earlier scan already reported, that one verifier missed and the next verifier reports again, is not counted as introduced: it does not trip `block_on_new_critical` / `block_on_new_high` and does not cause a rollback. It stays in the findings list.
 - **Rollback** — if the writer introduces a new CRITICAL finding *and* a gate fires, the loop rolls back to the pre-iteration snapshot before stopping. New files created by the writer are also removed.
 - **Divergence detection** — if total findings grow for 2 consecutive iterations, the loop stops to prevent regression spirals (the loop-divergence failure mode).
 - **Filtering** — configure `min_confidence_to_fix` and `min_severity_to_fix` in the config to limit what the writer attempts (e.g. only fix HIGH+ findings with ≥50% confidence).
@@ -336,7 +369,7 @@ For the per-mode runtime flow (sequence diagrams, state diagrams, full pseudo-co
 
 ## Evidence JSON
 
-`review` and `fix` modes emit a self-contained JSON evidence file with per-iteration counts and severity breakdowns — suitable for plotting, diffing across runs, or feeding into dashboards. Other modes emit markdown summaries or stdout output: `benchmark`, `compare`, and `reviewer-benchmark` write markdown to `reports/`, and `scan` prints a JSON summary to stdout (no report file).
+`review` and `fix` modes emit a self-contained JSON evidence file with per-iteration counts and severity breakdowns — suitable for plotting, diffing across runs, or feeding into dashboards. Other modes emit markdown summaries or stdout output: `benchmark`, `compare`, and `reviewer-benchmark` write markdown to `reports/`, and `scan` prints JSON (tool status plus findings) to stdout (no report file).
 
 ```json
 {
@@ -399,17 +432,18 @@ npm install
 npm run typecheck          # TypeScript — catches broken imports/types
 npm test                   # Vitest — CLI, schema, reporters, core modes (mocked LLMs)
 npm run build              # library (dist/) — what `npx secure-review` runs via bin
+npm run lint               # ESLint over src/ and test/
 npm run build:action       # GitHub Action bundle (dist-action/index.js) — commit when src/ changes affect the action
 ```
 
-Most tests mock LLM adapters and spin short-lived HTTP servers on `127.0.0.1`; they do not call external APIs unless you add separate live checks yourself.
+Tests mock the LLM adapters or point CLI mode at a stand-in binary; none of them calls a provider API. A few start real local tools (`npx`, `npm audit`).
 
 ### Smoke checks (fast, local)
 
 | Goal | Command |
 |------|---------|
 | CLI loads | `npx secure-review --help` |
-| Config + SAST path only | `npx secure-review scan ./src` (prints JSON summary to stdout; no report files) |
+| Config + SAST path only | `npx secure-review scan ./src` (prints JSON with the findings to stdout; no report files) |
 | Cost math only | `npx secure-review estimate ./src --mode review` or `--mode fix` |
 | Runtime probes (optional) | Use **[`secure-review-runtime`](https://github.com/sstaempfli/secure-review-runtime)** against a live app |
 

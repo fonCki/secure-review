@@ -97,10 +97,12 @@ The simplest mode. No LLM calls, no API keys required.
 1. Load `.secure-review.yml` and pass the requested path to `runAllSast`
 2. Run each enabled SAST tool sequentially (in src/sast/index.ts order):
      - semgrep (rulesets: `p/javascript`, `p/typescript`, `p/nodejs`, `p/owasp-top-ten` — explicit registry packs, not `--config auto`)
-     - eslint  (via `npx --no-install eslint --format json <path>`)
-     - npm audit (with the requested path as cwd)
+     - eslint  (via `npx --no-install eslint --format json <path>`, started in the
+                directory that holds the flat config; left out when
+                SECURE_REVIEW_SKIP_ESLINT=1)
+     - npm audit (with the requested path as cwd; "skipped" when there is no lockfile)
 3. Normalize each tool's output to the unified Finding schema
-4. Print summary as JSON to stdout; no report file written
+4. Print JSON to stdout — per-tool status, totalFindings and the findings; no report file written
 ```
 </details>
 
@@ -230,7 +232,12 @@ for i in 0 .. (max_iterations - 1):
     # Step C: Bookkeeping
     diff = compare(currentFindings, findingsAfter)
         .resolved   = in input but not in audit (matched by fingerprint)
-        .introduced = in audit but not in input
+        .introduced = in audit, not in input, AND never reported by any
+                      earlier scan of this run. A finding the registry already
+                      knows (reported in the initial union or an earlier
+                      iteration, missed by the previous verifier, reported
+                      again now) is "re-reported": it stays in findingsAfter
+                      but is not blamed on the writer.
         .newCritical = introduced.filter(severity == CRITICAL).count
         .newHigh     = introduced.filter(severity == HIGH).count
 
@@ -397,9 +404,14 @@ SAST runs before readers and feeds them context (configurable via `inject_into_r
 ```
 SAST tools currently wrapped:
   - semgrep   (explicit registry packs: p/javascript, p/typescript, p/nodejs, p/owasp-top-ten — not `--config auto`)
-  - eslint    (via local `npx --no-install eslint`; skipped if unavailable or not runnable)
-  - npm audit (runs `npm audit --json` with the scan path as cwd)
+  - eslint    (via local `npx --no-install eslint`, run from the directory of the flat config;
+               skipped if unavailable, not runnable, or SECURE_REVIEW_SKIP_ESLINT=1)
+  - npm audit (runs `npm audit --json` with the scan path as cwd; skipped without a lockfile)
 ```
+
+A tool that did not run always carries a reason (`not installed`, `no lockfile`, `disabled in config`, …) in the scan output and in the reports; "did not run" is never shown as "0 findings".
+
+None of these tools receives the provider API keys or the GitHub token. ESLint is the one that executes code from the scanned project (its flat config and plugins are JavaScript) — see the security notes in the [README](README.md#security-notes).
 
 Each tool's output is normalized to the same `Finding` schema as AI readers, so they all participate in the same dedup + confidence calculation. A finding caught by both semgrep and gemini-flash gets `confidence = min(1, 2/3) = 0.67`.
 
@@ -445,6 +457,8 @@ Used by `review` (one-shot) and every iteration of `fix`. Source: `src/findings/
 ### Cross-iteration stable identity (`S-NNN`)
 
 Inside a `fix` run, the same bug gets re-reported across iterations as the verifier rotates. Without a stable identity, the per-iter `introduced` count would be inflated by relabeling, and you couldn't follow one bug through the loop.
+
+The registry is also what keeps the regression gates honest under rotation. Each iteration's to-do list is one verifier's view, so a finding can drop off it without being fixed (that verifier missed it) and return when the next verifier looks. Because its fingerprint is already registered, it is treated as re-reported, not introduced: `block_on_new_critical` / `block_on_new_high` do not fire and nothing is rolled back. The same applies to the final verification, where all readers look again.
 
 A session-scoped registry assigns `S-NNN` the first time a fingerprint is seen, and reuses it for every subsequent sighting. The stable ID surfaces in markdown reports next to the per-call `F-NN` (e.g. `[S-007]`) so a reader can follow one bug across iterations. Source: `src/findings/identity.ts`.
 
