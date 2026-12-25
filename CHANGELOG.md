@@ -2,6 +2,12 @@
 
 All notable changes to `secure-review`. Newest first.
 
+## [1.1.1] — 2026-12-25
+
+Release-process change only; the CLI and the Action are identical to 1.1.0.
+
+- **Token-free publishing.** The package is now published from a GitHub Actions workflow through npm trusted publishing. The workflow authenticates with its GitHub OIDC identity, no npm token is stored in the repository, and the published package carries a provenance statement. Source: `.github/workflows/npm-publish.yml`.
+
 ## [1.1.0] — 2026-12-25
 
 Hardening and bug-fix release. The CLI and the Action keep their interface; everything that worked keeps working. New: one environment switch, findings in the `scan` output, and a generated config that runs without installing the package first.
