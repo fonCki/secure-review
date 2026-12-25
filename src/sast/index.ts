@@ -48,12 +48,19 @@ export function filterSastByPaths(summary: SastSummary, only: Set<string>): Sast
   };
 }
 
+/** Reason recorded for a tool the config leaves out, so reports do not call it "not installed". */
+export const SAST_DISABLED_REASON = 'disabled in config';
+
 export async function runAllSast(path: string, config: SecureReviewConfig['sast']): Promise<SastSummary> {
+  const off = (tool: 'semgrep' | 'eslint' | 'npm_audit'): { ran: boolean; count: number; error?: string } =>
+    config.enabled && config.tools.includes(tool)
+      ? { ran: false, count: 0 }
+      : { ran: false, count: 0, error: SAST_DISABLED_REASON };
   const summary: SastSummary = {
     findings: [],
-    semgrep: { ran: false, count: 0 },
-    eslint: { ran: false, count: 0 },
-    npmAudit: { ran: false, count: 0 },
+    semgrep: off('semgrep'),
+    eslint: off('eslint'),
+    npmAudit: off('npm_audit'),
   };
   if (!config.enabled) return summary;
 
