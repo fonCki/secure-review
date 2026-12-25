@@ -1,5 +1,7 @@
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
-import { dirname, isAbsolute, resolve, normalize } from 'node:path';
+import { basename, dirname, isAbsolute, resolve, normalize } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import * as YAML from 'js-yaml';
 import { SecureReviewConfigSchema, type SecureReviewConfig, EnvSchema, type Env } from './schema.js';
 
@@ -15,10 +17,25 @@ export async function loadConfig(configPath: string): Promise<LoadedConfig> {
   try {
     raw = await readFile(abs, 'utf8');
   } catch (err) {
+    if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {
+      throw new Error(
+        `Config file not found: ${abs}\n` +
+          'Run `secure-review init` to create one, or pass --config <file>.',
+      );
+    }
     const message = err instanceof Error ? err.message : String(err);
     throw new Error(`Failed to read config at ${abs}: ${message}`);
   }
-  const parsed = YAML.load(raw);
+  let parsed: unknown;
+  try {
+    parsed = YAML.load(raw);
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    throw new Error(`Invalid YAML in config ${abs}:\n${message}`);
+  }
+  if (parsed === undefined || parsed === null) {
+    throw new Error(`Config file is empty: ${abs}\nRun \`secure-review init --force\` to regenerate it.`);
+  }
   const result = SecureReviewConfigSchema.safeParse(parsed);
   if (!result.success) {
     const issues = result.error.issues
@@ -63,10 +80,57 @@ export function resolveSkillPath(skill: string, configDir: string): string {
   return resolved;
 }
 
+/** Where `secure-review init` points skills when the package is a project dependency. */
+const PACKAGE_SKILL_RE = /(?:^|\/)node_modules\/secure-review\/skills\/([A-Za-z0-9._-]+\.md)$/;
+
+/**
+ * Directory holding the skills shipped with this package, or undefined when it
+ * cannot be found. The layout differs per build: `dist/` and `dist-action/`
+ * sit next to `skills/`, the sources sit two levels below it.
+ */
+function bundledSkillsDir(): string | undefined {
+  let here: string;
+  try {
+    here = dirname(fileURLToPath(import.meta.url));
+  } catch {
+    return undefined;
+  }
+  for (const candidate of [resolve(here, '..', 'skills'), resolve(here, '..', '..', 'skills')]) {
+    if (existsSync(resolve(candidate, 'owasp-reviewer.md'))) return candidate;
+  }
+  return undefined;
+}
+
+/**
+ * Resolve a configured skill to the file to read. Same rules as
+ * {@link resolveSkillPath}, plus one fallback: a path of the form
+ * `node_modules/secure-review/skills/<name>.md` (what `init` writes) that does
+ * not exist on disk is served from the copy shipped with the running tool.
+ * That makes a generated config work with `npx secure-review` and in the
+ * GitHub Action without installing the package into the project first.
+ */
+export function resolveSkillFile(skill: string, configDir: string): string {
+  const resolved = resolveSkillPath(skill, configDir);
+  if (existsSync(resolved)) return resolved;
+  const match = PACKAGE_SKILL_RE.exec(skill.replace(/\\/g, '/'));
+  const dir = match ? bundledSkillsDir() : undefined;
+  if (match && dir) {
+    const bundled = resolve(dir, basename(match[1] as string));
+    if (existsSync(bundled)) return bundled;
+  }
+  return resolved;
+}
+
 export async function loadSkill(skillPath: string): Promise<string> {
   try {
     return await readFile(skillPath, 'utf8');
   } catch (err) {
+    if (err instanceof Error && 'code' in err && err.code === 'ENOENT') {
+      throw new Error(
+        `Skill file not found: ${skillPath}\n` +
+          'Check the `skill:` paths in .secure-review.yml (they are relative to the config file).',
+      );
+    }
     const message = err instanceof Error ? err.message : String(err);
     throw new Error(`Failed to read skill at ${skillPath}: ${message}`);
   }

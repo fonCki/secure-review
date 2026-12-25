@@ -1,11 +1,12 @@
 import { getAdapter } from '../adapters/factory.js';
 import type { Env, SecureReviewConfig } from '../config/schema.js';
-import { loadSkill, resolveSkillPath } from '../config/load.js';
+import { loadSkill, resolveSkillFile } from '../config/load.js';
 import { aggregate, severityBreakdown } from '../findings/aggregate.js';
 import { applyBaseline, type Baseline } from '../findings/baseline.js';
 import type { Finding, SeverityBreakdown } from '../findings/schema.js';
 import { runReviewer, type ReviewerRunOutput } from '../roles/reviewer.js';
 import { filterSastByPaths, runAllSast, type SastSummary } from '../sast/index.js';
+import { sastToolsLabel } from '../sast/label.js';
 import { normalizeFindingPaths, readSourceTree } from '../util/files.js';
 import { log } from '../util/logger.js';
 import { summarizeReviewHealth, type ReviewHealthStatus } from '../util/review-health.js';
@@ -50,7 +51,7 @@ export async function runReviewMode(input: ReviewModeInput): Promise<ReviewModeO
   // 2. Run SAST (treat its findings as additional "reviewers")
   let sast: SastSummary;
   if (config.sast.enabled) {
-    const sastSpinner = spinner('Running SAST (semgrep + eslint + npm-audit)');
+    const sastSpinner = spinner(`Running SAST (${sastToolsLabel(config.sast)})`);
     sast = await runAllSast(root, config.sast);
     sastSpinner.succeed(`SAST: ${sast.findings.length} finding${sast.findings.length === 1 ? '' : 's'}`);
     logSastSummary(sast);
@@ -72,11 +73,19 @@ export async function runReviewMode(input: ReviewModeInput): Promise<ReviewModeO
   // 3. Build context for reviewers
   const sastContextFindings = config.sast.inject_into_reviewer_context ? sast.findings : undefined;
 
-  // 4. Load skills + adapters + run reviewers (parallel if configured)
-  const reviewerRuns = normalizeReviewerRuns(
-    await runReviewers(config, configDir, env, files, sastContextFindings),
-    root,
-  );
+  // 4. Load skills + adapters + run reviewers (parallel if configured).
+  //    With nothing to read there is nothing to ask a model about: an empty
+  //    directory, or a --since range that changed no source file, must not
+  //    cost a round of reviewer calls.
+  let reviewerRuns: ReviewerRunOutput[] = [];
+  if (files.length === 0) {
+    log.warn('No source files to review — skipping the model reviewers.');
+  } else {
+    reviewerRuns = normalizeReviewerRuns(
+      await runReviewers(config, configDir, env, files, sastContextFindings),
+      root,
+    );
+  }
   const health = summarizeReviewHealth(reviewerRuns);
 
   // 5. Merge all findings (AI + SAST) into one aggregated set
@@ -125,7 +134,7 @@ async function runReviewers(
   );
   const runOne = async (reviewer: SecureReviewConfig['reviewers'][number]): Promise<ReviewerRunOutput> => {
     const adapter = getAdapter({ provider: reviewer.provider, model: reviewer.model }, env);
-    const skill = await loadSkill(resolveSkillPath(reviewer.skill, configDir));
+    const skill = await loadSkill(resolveSkillFile(reviewer.skill, configDir));
     log.debug(`${reviewer.name} → ${reviewer.provider}/${reviewer.model} (${adapter.mode})`);
     const result = await runReviewer({ reviewer, adapter, skill, files, priorFindings });
     completed += 1;
@@ -139,7 +148,7 @@ async function runReviewers(
     : await sequential(config.reviewers, runOne);
   sp.succeed(`Reviewers complete: ${N} done`);
   for (const r of results) {
-    const status = r.status === 'failed' ? 'FAILED' : `${r.findings.length} findings`;
+    const status = r.status === 'failed' ? 'FAILED' : `${r.findings.length} finding${r.findings.length === 1 ? '' : 's'}`;
     log.info(`  ${r.reviewer}: ${status} ($${r.usage.costUSD.toFixed(3)}, ${(r.durationMs / 1000).toFixed(1)}s)`);
   }
   return results;

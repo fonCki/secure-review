@@ -1,5 +1,5 @@
 export * from './config/schema.js';
-export { loadConfig, loadEnv, loadSkill, resolveSkillPath } from './config/load.js';
+export { loadConfig, loadEnv, loadSkill, resolveSkillFile, resolveSkillPath } from './config/load.js';
 export * from './findings/schema.js';
 export { parseFindings, extractJson } from './findings/parse.js';
 export { aggregate, severityBreakdown, agreementCount } from './findings/aggregate.js';

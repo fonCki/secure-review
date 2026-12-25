@@ -462,6 +462,7 @@ describe('runFixMode divergence detection', () => {
     vi.doMock('../src/config/load.js', () => ({
       loadSkill: vi.fn(async () => '# Skill'),
       resolveSkillPath: vi.fn((s: string) => s),
+      resolveSkillFile: vi.fn((s: string) => s),
     }));
 
     vi.doMock('../src/sast/index.js', () => ({
@@ -565,6 +566,7 @@ describe('runFixMode divergence detection', () => {
     vi.doMock('../src/config/load.js', () => ({
       loadSkill: vi.fn(async () => '# Skill'),
       resolveSkillPath: vi.fn((s: string) => s),
+      resolveSkillFile: vi.fn((s: string) => s),
     }));
 
     vi.doMock('../src/sast/index.js', () => ({

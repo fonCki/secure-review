@@ -1,6 +1,6 @@
 import { getAdapter } from '../adapters/factory.js';
 import type { Env, SecureReviewConfig } from '../config/schema.js';
-import { loadSkill, resolveSkillPath } from '../config/load.js';
+import { loadSkill, resolveSkillFile } from '../config/load.js';
 import { aggregate, agreementCount } from '../findings/aggregate.js';
 import { diffFindings } from '../findings/diff.js';
 import type { Finding } from '../findings/schema.js';
@@ -59,7 +59,7 @@ export async function runReviewerBenchmark(input: {
     config.reviewers.map(async (r) => ({
       ref: r,
       adapter: getAdapter({ provider: r.provider, model: r.model }, env),
-      skill: await loadSkill(resolveSkillPath(r.skill, configDir)),
+      skill: await loadSkill(resolveSkillFile(r.skill, configDir)),
     })),
   );
 

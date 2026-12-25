@@ -134,3 +134,64 @@ describe('CLI `pr` subcommand — local-invocation guidance (papercut #5)', () =
     expect(combined).toMatch(/secure-review fix/);
   });
 });
+
+describe('CLI `scan`', () => {
+  function runScan(target: string, extra: string[] = []): ReturnType<typeof spawnSync> {
+    const fixture = makeFixture(['ok-a']);
+    const env = { ...process.env };
+    delete env.GITHUB_ACTIONS;
+    return spawnSync(process.execPath, [cliPath, ...extra, 'scan', target, '--config', fixture.config], {
+      env,
+      cwd: fixture.root,
+      encoding: 'utf8',
+    });
+  }
+
+  it('exits 1 with a plain message when the path does not exist', () => {
+    const result = runScan('./no-such-dir');
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/Path not found: .*no-such-dir/);
+  });
+
+  it('prints parseable JSON that includes the findings, also under --quiet', () => {
+    for (const extra of [[], ['--quiet']]) {
+      const result = runScan('.', extra);
+      expect(result.status).toBe(0);
+      const parsed = JSON.parse(String(result.stdout)) as { totalFindings: number; findings: unknown[] };
+      expect(parsed.totalFindings).toBe(0);
+      expect(parsed.findings).toEqual([]);
+    }
+  });
+});
+
+describe('CLI fails before any work when the configuration cannot run', () => {
+  it('lists every missing API key and exits 1', () => {
+    const fixture = makeFixture(['ok-a', 'ok-b']);
+    const env = { ...process.env };
+    delete env.GITHUB_ACTIONS;
+    delete env.ANTHROPIC_API_KEY;
+    delete env.ANTHROPIC_MODE;
+    const result = spawnSync(
+      process.execPath,
+      [cliPath, 'review', fixture.root, '--config', fixture.config, '--yes'],
+      { env, cwd: fixture.root, encoding: 'utf8' },
+    );
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/2 configuration problems/);
+    expect(result.stderr).toMatch(/reviewer ok-a: ANTHROPIC_API_KEY is not set/);
+    expect(result.stderr).toMatch(/reviewer ok-b: ANTHROPIC_API_KEY is not set/);
+    // Nothing started: no estimate, no SAST, no report.
+    expect(result.stdout).not.toMatch(/Review mode/);
+  });
+
+  it('rejects a non-numeric --run instead of writing null into the evidence', () => {
+    const fixture = makeFixture(['ok-a']);
+    const result = spawnSync(
+      process.execPath,
+      [cliPath, 'review', fixture.root, '--config', fixture.config, '--run', 'abc'],
+      { env: { ...process.env }, cwd: fixture.root, encoding: 'utf8' },
+    );
+    expect(result.status).toBe(1);
+    expect(result.stderr).toMatch(/run number must be a positive integer/);
+  });
+});

@@ -1,6 +1,6 @@
 import { getAdapter } from '../adapters/factory.js';
 import type { Env, ModelRef, SecureReviewConfig } from '../config/schema.js';
-import { loadSkill, resolveSkillPath } from '../config/load.js';
+import { loadSkill, resolveSkillFile } from '../config/load.js';
 import { aggregate, severityBreakdown } from '../findings/aggregate.js';
 import { diffFindings } from '../findings/diff.js';
 import type { Finding } from '../findings/schema.js';
@@ -60,7 +60,7 @@ export async function runBenchmarkMode(input: BenchmarkModeInput): Promise<Bench
     config.reviewers.map(async (r) => ({
       ref: r,
       adapter: getAdapter({ provider: r.provider, model: r.model }, env),
-      skill: await loadSkill(resolveSkillPath(r.skill, configDir)),
+      skill: await loadSkill(resolveSkillFile(r.skill, configDir)),
     })),
   );
   if (reviewerInstances.length === 0) throw new Error('At least one reviewer is required');
@@ -122,7 +122,7 @@ export async function runBenchmarkMode(input: BenchmarkModeInput): Promise<Bench
     log.header(`Benchmarking writer: ${writerName} (${writerRef.model})`);
 
     const writerAdapter = getAdapter({ provider: writerRef.provider, model: writerRef.model }, env);
-    const writerSkill = await loadSkill(resolveSkillPath(writerRef.skill, configDir));
+    const writerSkill = await loadSkill(resolveSkillFile(writerRef.skill, configDir));
 
     const iterStart = Date.now();
     let filesChanged = 0;

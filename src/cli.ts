@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { readFile } from 'node:fs/promises';
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { dirname, isAbsolute, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -143,6 +143,7 @@ import {
 } from './findings/baseline.js';
 import { FindingSchema, type Finding } from './findings/schema.js';
 import { log, setQuiet, setVerbose } from './util/logger.js';
+import { assertPreflight } from './util/preflight.js';
 import {
   estimateRunCost,
   formatEstimateText,
@@ -197,6 +198,28 @@ export function parseMaxWallTimeMinutes(raw: string): number {
     throw new InvalidArgumentError('wall-time cap must be a finite number greater than 0 minutes');
   }
   return n;
+}
+
+export function parseRunNumber(raw: string): number {
+  const n = Number(raw);
+  if (raw.trim() === '' || !Number.isInteger(n) || n < 1) {
+    throw new InvalidArgumentError('run number must be a positive integer');
+  }
+  return n;
+}
+
+/**
+ * Resolve a path argument and fail with a plain message when it does not
+ * exist, before any tool is started on it.
+ */
+export function resolveExistingPath(path: string): string {
+  const abs = resolve(path);
+  try {
+    statSync(abs);
+  } catch {
+    throw new Error(`Path not found: ${abs}`);
+  }
+  return abs;
 }
 
 /** Read a GitHub Actions workflow input from `INPUT_<NAME>`. */
@@ -472,14 +495,15 @@ async function main(): Promise<void> {
     .option('--since <ref>', 'only review files changed since this git ref (branch, commit, or tag)')
     .option('--baseline <file|none>', `baseline file of accepted findings; pass 'none' to disable (default: auto-detect ${DEFAULT_BASELINE_FILENAME} in scan root)`)
     .option('--task-id <id>', 'task identifier for evidence JSON', 'unknown')
-    .option('--run <n>', 'run number', '1')
+    .option('--run <n>', 'run number for evidence JSON', parseRunNumber, 1)
     .option('-y, --yes', 'skip the pre-run cost-estimate confirmation prompt', false)
     .option('--no-estimate', 'skip the pre-run cost estimate entirely (no print, no prompt)')
-    .action(async (path: string, opts: { config: string; outputDir: string; since?: string; baseline?: string; taskId: string; run: string; yes: boolean; estimate: boolean }) => {
+    .action(async (path: string, opts: { config: string; outputDir: string; since?: string; baseline?: string; taskId: string; run: number; yes: boolean; estimate: boolean }) => {
       try {
         const { config, configDir } = await loadConfig(opts.config);
         const env = loadEnv();
-        const root = resolve(path);
+        const root = resolveExistingPath(path);
+        assertPreflight(config, configDir, env);
         // Compute the --since file set ONCE and pass it to both the cost
         // estimate and the actual review (Bug 8 follow-up). Avoids running
         // `git diff --name-only` twice on large repos and eliminates the
@@ -521,7 +545,7 @@ async function main(): Promise<void> {
         await writeFileSafe(htmlPath, renderReviewHtml(output));
         const evidence = renderReviewEvidence(output, {
           taskId: opts.taskId,
-          run: Number(opts.run),
+          run: opts.run,
           modelVersion: config.reviewers.map((r) => r.model).join('+'),
           toolVersion: version,
           reviewerNames: config.reviewers.map((r) => r.name),
@@ -534,7 +558,8 @@ async function main(): Promise<void> {
         const baselineNote = output.baselineSuppressed.length > 0
           ? ` · ${output.baselineSuppressed.length} baselined`
           : '';
-        log.info(`Total: ${output.findings.length} findings${baselineNote} · $${output.totalCostUSD.toFixed(3)}`);
+        const plural = output.findings.length === 1 ? '' : 's';
+        log.info(`Total: ${output.findings.length} finding${plural}${baselineNote} · $${output.totalCostUSD.toFixed(3)}`);
       } catch (err) {
         log.error(err instanceof Error ? err.message : String(err));
         process.exit(1);
@@ -553,7 +578,7 @@ async function main(): Promise<void> {
     .option('--max-cost-usd <n>', 'override cost cap', parseMaxCostUsd)
     .option('--max-wall-time-minutes <n>', 'override wall-time cap for the fix loop', parseMaxWallTimeMinutes)
     .option('--task-id <id>', 'task identifier for evidence JSON', 'unknown')
-    .option('--run <n>', 'run number', '1')
+    .option('--run <n>', 'run number for evidence JSON', parseRunNumber, 1)
     .option('-y, --yes', 'skip the pre-run cost-estimate confirmation prompt', false)
     .option('--no-estimate', 'skip the pre-run cost estimate entirely (no print, no prompt)')
     .action(
@@ -568,7 +593,7 @@ async function main(): Promise<void> {
           maxCostUsd?: number;
           maxWallTimeMinutes?: number;
           taskId: string;
-          run: string;
+          run: number;
           yes: boolean;
           estimate: boolean;
         },
@@ -579,7 +604,8 @@ async function main(): Promise<void> {
           if (opts.maxIterations !== undefined) config.fix.max_iterations = opts.maxIterations;
           applyMaxCostOverride(config, opts.maxCostUsd);
           applyMaxWallTimeOverride(config, opts.maxWallTimeMinutes);
-          const root = resolve(path);
+          const root = resolveExistingPath(path);
+          assertPreflight(config, configDir, env, { writer: true });
           // Compute the --since file set ONCE and pass it to both the cost
           // estimate and the actual fix (Bug 8 follow-up). Avoids two git
           // calls + eliminates TOCTOU between estimate and run.
@@ -627,7 +653,7 @@ async function main(): Promise<void> {
           await writeFileSafe(htmlPath, renderFixHtml(output));
           const evidence = renderFixEvidence(output, {
             taskId: opts.taskId,
-            run: Number(opts.run),
+            run: opts.run,
             modelVersion: `${config.writer.model}|${config.reviewers.map((r) => r.model).join('+')}`,
             toolVersion: version,
             reviewerNames: config.reviewers.map((r) => r.name),
@@ -706,6 +732,7 @@ async function main(): Promise<void> {
 
         const token = env.GITHUB_TOKEN;
         if (!token) throw new Error('GITHUB_TOKEN is not set');
+        assertPreflight(config, configDir, env);
 
         const { Octokit } = await import('@octokit/rest');
         const octokit = new Octokit({ auth: token });
@@ -770,7 +797,7 @@ async function main(): Promise<void> {
         }
         const { config } = await loadConfig(opts.config);
         if (opts.maxIterations !== undefined) config.fix.max_iterations = opts.maxIterations;
-        const root = resolve(path);
+        const root = resolveExistingPath(path);
         // Bug 8 (PR #3 audit): standalone `estimate` subcommand also needs
         // --since support so its output matches what `review`/`fix` will
         // actually scan when run with the same flag.
@@ -800,14 +827,18 @@ async function main(): Promise<void> {
     .action(async (path: string, opts: { config: string }) => {
       try {
         const { config } = await loadConfig(opts.config);
+        const root = resolveExistingPath(path);
         const { runAllSast } = await import('./sast/index.js');
-        const result = await runAllSast(resolve(path), config.sast);
-        log.info(JSON.stringify(
+        const result = await runAllSast(root, config.sast);
+        // The JSON is the result of this command, not progress chatter: it
+        // goes to stdout as-is (parseable, and printed under --quiet too).
+        console.log(JSON.stringify(
           {
             semgrep: result.semgrep,
             eslint: result.eslint,
             npmAudit: result.npmAudit,
             totalFindings: result.findings.length,
+            findings: result.findings,
           },
           null,
           2,
@@ -843,7 +874,9 @@ async function main(): Promise<void> {
       try {
         const { config, configDir } = await loadConfig(opts.config);
         const env = loadEnv();
-        const output = await runBenchmarkMode({ root: resolve(path), config, configDir, env });
+        const root = resolveExistingPath(path);
+        assertPreflight(config, configDir, env, { writer: true });
+        const output = await runBenchmarkMode({ root, config, configDir, env });
 
         const stamp = timestamp();
         const mdPath = resolve(opts.outputDir, `benchmark-${stamp}.md`);
@@ -869,9 +902,12 @@ async function main(): Promise<void> {
       try {
         const { config, configDir } = await loadConfig(opts.config);
         const env = loadEnv();
+        const rootA = resolveExistingPath(pathA);
+        const rootB = resolveExistingPath(pathB);
+        assertPreflight(config, configDir, env);
         const output = await runCompareMode({
-          rootA: resolve(pathA),
-          rootB: resolve(pathB),
+          rootA,
+          rootB,
           config,
           configDir,
           env,
@@ -907,8 +943,10 @@ async function main(): Promise<void> {
         const { config, configDir } = await loadConfig(opts.config);
         const env = loadEnv();
         const stamp = timestamp();
+        const root = resolveExistingPath(scanPath);
+        assertPreflight(config, configDir, env);
         const output = await runReviewerBenchmark({
-          root: resolve(scanPath),
+          root,
           config,
           configDir,
           env,

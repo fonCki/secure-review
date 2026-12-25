@@ -24,6 +24,7 @@ vi.mock('../src/adapters/factory.js', () => ({
 vi.mock('../src/config/load.js', () => ({
   loadSkill: vi.fn(async () => '# Skill'),
   resolveSkillPath: vi.fn((skill: string) => skill),
+  resolveSkillFile: vi.fn((skill: string) => skill),
 }));
 
 vi.mock('../src/sast/index.js', () => ({
