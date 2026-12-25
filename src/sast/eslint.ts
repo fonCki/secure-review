@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { Finding } from '../findings/schema.js';
+import { scrubbedEnv } from '../util/child-env.js';
 
 export interface EslintResult {
   available: boolean;
@@ -89,7 +90,7 @@ export async function runEslint(path: string, reviewerName = 'eslint'): Promise<
 
 function run(bin: string, args: string[]): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'], env: scrubbedEnv() });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d: Buffer) => {

@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import type { Finding } from '../findings/schema.js';
+import { scrubbedEnv } from '../util/child-env.js';
 
 export interface AuditResult {
   available: boolean;
@@ -65,7 +66,7 @@ function run(
   cwd: string,
 ): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'], cwd });
+    const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'], cwd, env: scrubbedEnv() });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d: Buffer) => {

@@ -2,7 +2,7 @@
 import { readFile } from 'node:fs/promises';
 import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { execFile } from 'node:child_process';
-import { dirname, resolve } from 'node:path';
+import { dirname, isAbsolute, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline/promises';
@@ -17,12 +17,51 @@ import { createInterface } from 'node:readline/promises';
 // exports a key that .env also defines, the shell value silently wins. That
 // has been a confusing failure mode in practice ("I edited .env, why is the
 // tool still using the old key?"). Detect the conflict up front and warn.
-if (existsSync('.env')) {
+//
+// Only the variables this tool itself reads are taken from .env. The file sits
+// in the directory being reviewed, so it may not be yours (a cloned repository,
+// a pull request checkout). Anything else it sets is ignored: NODE_OPTIONS would
+// run code in every child process, and a provider *_BASE_URL would send your
+// API key to whatever host the file names. Export those in the shell if you
+// need them. Inside GitHub Actions the file is not read at all: keys come from
+// secrets there, and a committed .env is repository content.
+const DOTENV_ALLOWED_KEYS = new Set([
+  'ANTHROPIC_API_KEY',
+  'OPENAI_API_KEY',
+  'GOOGLE_API_KEY',
+  'ANTHROPIC_MODE',
+  'OPENAI_MODE',
+  'GOOGLE_MODE',
+  'CLAUDE_CLI_BIN',
+  'GEMINI_CLI_BIN',
+  'GITHUB_TOKEN',
+]);
+const DOTENV_BIN_KEYS = new Set(['CLAUDE_CLI_BIN', 'GEMINI_CLI_BIN']);
+
+if (process.env.GITHUB_ACTIONS !== 'true' && existsSync('.env')) {
   warnEnvConflicts('.env');
-  try {
-    process.loadEnvFile('.env');
-  } catch {
-    // older Node, or malformed .env — fall back silently
+  loadDotEnv('.env');
+}
+
+function loadDotEnv(envFilePath: string): void {
+  const ignored: string[] = [];
+  for (const [key, value] of parseEnvFile(envFilePath)) {
+    if (!DOTENV_ALLOWED_KEYS.has(key)) {
+      if (/_BASE_URL$|_PROXY$|^NODE_OPTIONS$/i.test(key)) ignored.push(key);
+      continue;
+    }
+    // A CLI binary named by .env must be a command on PATH or an absolute
+    // path, never a relative path into the directory under review.
+    if (DOTENV_BIN_KEYS.has(key) && !isAbsolute(value) && /[\\/]/.test(value)) {
+      ignored.push(key);
+      continue;
+    }
+    if (process.env[key] === undefined) process.env[key] = value;
+  }
+  if (ignored.length > 0) {
+    process.stderr.write(
+      `\n⚠ Ignored from .env: ${ignored.join(', ')} — export in your shell if you need them.\n\n`,
+    );
   }
 }
 
@@ -39,13 +78,15 @@ function parseEnvFile(path: string): Map<string, string> {
     if (!line || line.startsWith('#')) continue;
     const eq = line.indexOf('=');
     if (eq <= 0) continue;
-    const key = line.slice(0, eq).trim();
+    const key = line.slice(0, eq).trim().replace(/^export\s+/, '');
     let val = line.slice(eq + 1).trim();
-    if (
-      (val.startsWith('"') && val.endsWith('"')) ||
-      (val.startsWith("'") && val.endsWith("'"))
-    ) {
-      val = val.slice(1, -1);
+    const quote = val[0];
+    const close = quote === '"' || quote === "'" ? val.indexOf(quote, 1) : -1;
+    if (close > 0) {
+      val = val.slice(1, close);
+    } else {
+      // Unquoted values may carry a trailing comment: KEY=value   # note
+      val = val.replace(/\s+#.*$/, '');
     }
     vars.set(key, val);
   }
@@ -53,7 +94,8 @@ function parseEnvFile(path: string): Map<string, string> {
 }
 
 function maskSecret(v: string): string {
-  if (v.length <= 8) return '****';
+  // Short values would be mostly revealed by a head-and-tail preview.
+  if (v.length < 24) return '****';
   return `${v.slice(0, 4)}…${v.slice(-4)}`;
 }
 
@@ -61,6 +103,7 @@ function warnEnvConflicts(envFilePath: string): void {
   const fileVars = parseEnvFile(envFilePath);
   const conflicts: Array<{ key: string; fileValue: string; shellValue: string }> = [];
   for (const [key, fileValue] of fileVars) {
+    if (!DOTENV_ALLOWED_KEYS.has(key)) continue;
     const shellValue = process.env[key];
     if (shellValue !== undefined && shellValue !== fileValue) {
       conflicts.push({ key, fileValue, shellValue });

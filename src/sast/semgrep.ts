@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process';
 import type { Finding } from '../findings/schema.js';
+import { scrubbedEnv } from '../util/child-env.js';
 
 export interface SemgrepResult {
   available: boolean;
@@ -85,7 +86,7 @@ function normalizeSemgrepSeverity(s?: string): Finding['severity'] {
 
 function run(bin: string, args: string[]): Promise<{ stdout: string; stderr: string; exitCode: number }> {
   return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(bin, args, { stdio: ['ignore', 'pipe', 'pipe'], env: scrubbedEnv() });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d: Buffer) => {
