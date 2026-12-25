@@ -2,6 +2,43 @@
 
 All notable changes to `secure-review`. Newest first.
 
+## [1.1.0] — 2026-12-25
+
+Hardening and bug-fix release. The CLI and the Action keep their interface; everything that worked keeps working. New: one environment switch, findings in the `scan` output, and a generated config that runs without installing the package first.
+
+### Security
+
+- **SAST tools no longer receive secrets.** Semgrep, ESLint and `npm audit` run without the provider API keys and the GitHub token in their environment. An ESLint flat config is code and an `.npmrc` can interpolate any variable into a registry header. Source: `src/util/child-env.ts`.
+- **`.env` is an allow-list.** Only the variables the tool reads are taken from `.env` in the working directory. `NODE_OPTIONS`, proxy and `*_BASE_URL` settings are ignored with a warning, a CLI binary may not be a relative path, and the file is not read inside GitHub Actions (there it is repository content). The shell/`.env` conflict warning no longer previews short values. Source: `src/cli.ts`.
+- **`SECURE_REVIEW_SKIP_ESLINT=1`** leaves the ESLint layer out. ESLint executes the scanned project's config and plugins, so this is the switch for code you do not trust. It is read from the real environment only. The risk is now spelled out in the README ("Security notes"). Source: `src/sast/eslint.ts`.
+- **The Claude CLI adapter runs with its tools off.** `ANTHROPIC_MODE=cli` now starts `claude` with `--tools "" --strict-mcp-config --disable-slash-commands`, in an empty scratch directory instead of the reviewed repository. A CLI too old for these flags still works (with a warning). The Gemini CLI has no equivalent flag; that is documented instead. Source: `src/adapters/anthropic-cli.ts`, `src/adapters/cli-runner.ts`.
+- **Generated workflow and README example:** `checks: write` removed (never used), `persist-credentials: false` on checkout, `npm ci --ignore-scripts`, and third-party actions pinned to commit SHAs. The repository's own workflows are pinned the same way.
+- **Dependencies:** `zod` 3 → 4 and `openai` 4 → 6 (clears the high-severity `zod` advisory for everyone installing the package), `vitest` 2 → 4 (dev; clears the `vite`/`esbuild`/`tinypool` advisories). `npm audit --omit=dev` reports 0 vulnerabilities; one low-severity development-only advisory remains (esbuild's dev server on Windows, pinned by `tsup`).
+
+### Fixed
+
+- **Fix loop blamed the writer for old findings.** With rotating verifiers, a finding from the initial scan that verifier A missed and verifier B reported again was counted as "introduced". With `block_on_new_critical` that rolled back a good fix and ended the run with exit code 2; the final verification had the same flaw. Findings an earlier scan already reported are now treated as re-reported: they stay in the list but do not trip the regression gates. Source: `src/modes/fix.ts`, `src/findings/identity.ts`.
+- **`ANTHROPIC_MODE=cli` did not work with a Claude subscription.** `claude --bare` only authenticates with an API key, so a logged-in CLI answered "Not logged in". The adapter now retries without `--bare` in that case. CLI errors show the CLI's message instead of a JSON dump.
+- **An empty scope still called (and billed) every reviewer.** `review` and `fix` on a directory without source files, or with a `--since` range that changed none, now make no model calls.
+- **`npm audit` without a lockfile was reported as "ran, 0 findings".** It is now reported as skipped, with the reason. A missing `semgrep` is reported as `not installed` instead of an empty error.
+- **ESLint used the wrong config when scanning another directory.** It is now started in the directory that holds the flat config, which is where ESLint looks for it and where the project's own ESLint is installed.
+- **`scan <missing-path>` exited 0** with misleading tool errors. All path arguments are now checked first (`Path not found: …`, exit 1).
+- **`--run abc` wrote `"run": null`** into the evidence JSON. The value must be a positive integer.
+- **Tools switched off in the config were shown as "not installed"**, and the progress line always named all three tools. Both now follow `sast.tools`.
+- **`init` output did not run under `npx`.** The generated config points at `node_modules/secure-review/skills/…`, which only exists when the package is a project dependency. Those paths now fall back to the skills shipped with the tool, so the config works with plain `npx secure-review` and in the Action. The generated workflow no longer claims to be pinned to a commit when it uses `@v1`.
+
+### Improved
+
+- **`scan` prints the findings**, as one JSON document on stdout (also under `--quiet`), so the SAST-only mode is usable on its own and can be piped to `jq`. Before, it printed counts only, behind a log prefix.
+- **Missing API keys and skill files are reported up front, all at once** — before the cost prompt and before SAST runs — instead of one at a time after half a minute of scanning.
+- **Config errors say what to do:** a missing config suggests `secure-review init`, invalid YAML names the file, an empty file is called empty.
+- CI runs the linter. Test timeouts are sized for suites that build and spawn the CLI.
+- The Action bundle no longer ships TypeScript declaration files (unused, and their source maps carried local build paths). `npm run build:action` now starts from a clean directory.
+
+### Tests
+
+- Test count: 230 → 281. New suites: `cli-adapters`, `sast-tools`, `preflight`, `fix-reappeared`, `no-source-files`; additions to `config-load`, `cli-options`, `cli-exit-codes`, `init`.
+
 ## [1.0.2] — 2026-05-14
 
 Bug fixes and UX polish — surfaced by end-to-end testing on a fresh Condition A target (Claude Sonnet 4.6 + OWASP). No breaking changes; all working paths unaffected.
