@@ -8,11 +8,14 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('@octokit/rest', () => ({
-  Octokit: vi.fn(() => ({
-    pulls: {
-      createReview: mocks.createReview,
-    },
-  })),
+  // A regular function, not an arrow: the code under test calls `new Octokit()`.
+  Octokit: vi.fn(function () {
+    return {
+      pulls: {
+        createReview: mocks.createReview,
+      },
+    };
+  }),
 }));
 
 const { evaluatePrGates, evaluateRuntimePrGate, postPrReview } = await import('../src/reporters/github-pr.js');

@@ -49,5 +49,6 @@ describe('runEslint — config-missing graceful skip (papercut #1)', () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
-  });
+    // Spawns a real `npx eslint`, which can take several seconds on a cold cache.
+  }, 60_000);
 });
