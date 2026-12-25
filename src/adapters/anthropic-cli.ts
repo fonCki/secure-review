@@ -1,55 +1,77 @@
-import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
 import { z } from 'zod';
 import { estimateCost } from '../util/cost.js';
+import { log } from '../util/logger.js';
+import { cliFailureDetail, runCli, sanitizeCliArg, type CliResult, type CliRunner } from './cli-runner.js';
 import type { CompleteInput, CompleteOutput, ModelAdapter } from './types.js';
 
 /**
- * Shells out to `claude -p` for local development. Uses Claude CLI's
- * --output-format stream-json to capture usage data. Local-dev only:
+ * Flags that take the CLI's agent abilities away for a review call. The model
+ * is reading untrusted code that may carry instructions aimed at it; with no
+ * tools and no MCP servers it can only answer in text.
+ *   --tools ""                 no built-in tools (Bash, Read, Edit, WebFetch, ...)
+ *   --strict-mcp-config        ignore every MCP server configured on the machine
+ *   --disable-slash-commands   no skills or custom commands
+ */
+const RESTRICT_FLAGS = ['--tools', '', '--strict-mcp-config', '--disable-slash-commands'] as const;
+
+/**
+ * Shells out to `claude -p` for local development. Uses the CLI's
+ * `--output-format json` to capture the answer and usage data. Local-dev only:
  * the factory refuses this adapter inside GitHub Actions runners.
  */
 export class AnthropicCLIAdapter implements ModelAdapter {
   readonly provider = 'anthropic' as const;
   readonly mode = 'cli' as const;
+  /** Set once a run shows this CLI is too old for RESTRICT_FLAGS. */
+  private restricted = true;
+  /** Set once a run shows `--bare` cannot authenticate on this machine. */
+  private bare = true;
 
   constructor(
     readonly model: string,
     private readonly binary: string = 'claude',
+    private readonly run: CliRunner = runCli,
   ) {}
 
   async complete(input: CompleteInput): Promise<CompleteOutput> {
     const started = Date.now();
-    // Use --bare to strip Claude Code's default coder system prompt (which
-    // would otherwise cause the model to respond with prose explanation
-    // rather than the JSON we request). --system-prompt replaces the system
-    // block with our reviewer instructions. The user prompt goes on stdin.
-    const sanitizedSystem = sanitizeCliArg(input.system);
-    const args = [
-      '-p',
-      '--bare',
-      '--system-prompt',
-      sanitizedSystem,
-      '--output-format',
-      'json',
-      '--model',
-      this.model,
-    ];
-    const result = await runCli(this.binary, args, input.user);
+    const system = sanitizeCliArg(input.system);
+
+    // At most three attempts: as configured, then once for each of the two
+    // downgrades below. Anything else fails straight away.
+    let outcome = await this.invoke(system, input.user);
+    for (let i = 0; i < 2 && outcome.error !== undefined; i += 1) {
+      if (this.restricted && /unknown option/i.test(outcome.error)) {
+        this.restricted = false;
+        log.warn(
+          `${this.binary} does not accept the flags that switch its tools off; running it with tools enabled. Update Claude Code to restore the restriction.`,
+        );
+      } else if (this.bare && /not logged in|\/login/i.test(outcome.error)) {
+        // `--bare` only authenticates with ANTHROPIC_API_KEY. Without one,
+        // fall back to the CLI's own login (subscription).
+        this.bare = false;
+        log.debug(`${this.binary} --bare is not logged in; retrying with the CLI's own login`);
+      } else {
+        break;
+      }
+      outcome = await this.invoke(system, input.user);
+    }
+    if (outcome.error !== undefined) {
+      throw new Error(`CLI ${this.binary} failed: ${outcome.error}`);
+    }
+
+    const { result } = outcome;
     let text = result.stdout;
     let inputTokens = 0;
     let outputTokens = 0;
     let costFromCli: number | undefined;
-    try {
-      const parsed = JSON.parse(result.stdout) as unknown;
-      const validated = parseCliOutput(parsed);
-      if (validated !== null) {
-        if (validated.result) text = validated.result;
-        inputTokens = validated.usage?.input_tokens ?? 0;
-        outputTokens = validated.usage?.output_tokens ?? 0;
-        costFromCli = validated.total_cost_usd;
-      }
-    } catch {
+    const entry = outcome.entry;
+    if (entry) {
+      if (entry.result) text = entry.result;
+      inputTokens = entry.usage?.input_tokens ?? 0;
+      outputTokens = entry.usage?.output_tokens ?? 0;
+      costFromCli = entry.total_cost_usd;
+    } else {
       // Not JSON — treat raw stdout as text, estimate cost from length
       inputTokens = Math.ceil(input.user.length / 4);
       outputTokens = Math.ceil(text.length / 4);
@@ -65,6 +87,44 @@ export class AnthropicCLIAdapter implements ModelAdapter {
       raw: result,
     };
   }
+
+  private buildArgs(system: string): string[] {
+    // --bare strips Claude Code's own context (hooks, CLAUDE.md, plugins) and
+    // --system-prompt replaces the default coder prompt with the reviewer
+    // instructions, so the model answers with the JSON we ask for. The user
+    // prompt goes on stdin.
+    return [
+      '-p',
+      ...(this.bare ? ['--bare'] : []),
+      ...(this.restricted ? RESTRICT_FLAGS : []),
+      '--system-prompt',
+      system,
+      '--output-format',
+      'json',
+      '--model',
+      this.model,
+    ];
+  }
+
+  private async invoke(
+    system: string,
+    user: string,
+  ): Promise<{ result: CliResult; entry: CliResultEntry | null; error?: string }> {
+    const result = await this.run(this.binary, this.buildArgs(system), { stdin: user, isolatedCwd: true });
+    let entry: CliResultEntry | null = null;
+    try {
+      entry = parseCliOutput(JSON.parse(result.stdout) as unknown);
+    } catch {
+      entry = null;
+    }
+    // The CLI reports API and login problems as a result entry with
+    // `is_error: true`; its text is the message worth showing.
+    if (result.exitCode !== 0 || entry?.is_error === true) {
+      const detail = entry?.is_error === true && entry.result ? entry.result : cliFailureDetail(result);
+      return { result, entry, error: `exited ${result.exitCode}: ${detail}` };
+    }
+    return { result, entry };
+  }
 }
 
 const CliUsageSchema = z.object({
@@ -75,6 +135,7 @@ const CliUsageSchema = z.object({
 const CliResultEntrySchema = z.object({
   type: z.string().optional(),
   result: z.string().optional(),
+  is_error: z.boolean().optional(),
   total_cost_usd: z.number().optional(),
   usage: CliUsageSchema.optional(),
 });
@@ -93,67 +154,4 @@ function parseCliOutput(parsed: unknown): CliResultEntry | null {
     return CliResultEntrySchema.parse(parsed);
   }
   return null;
-}
-
-/**
- * Strip control characters that could be misinterpreted by the CLI binary
- * when passed as a command-line argument.
- */
-function sanitizeCliArg(value: string): string {
-  // Remove null bytes and other control characters except common whitespace
-  return value.replace(/[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]/g, '');
-}
-
-interface CliResult {
-  stdout: string;
-  stderr: string;
-  exitCode: number;
-}
-
-/**
- * Validate that the binary path is safe to execute:
- * - Must be a non-empty string
- * - Must not contain shell metacharacters
- * - If it is an absolute path, it must exist on disk
- */
-function validateBinaryPath(bin: string): void {
-  if (!bin || typeof bin !== 'string') {
-    throw new Error('CLI binary path must be a non-empty string');
-  }
-  // Disallow shell metacharacters and path traversal
-  if (/[;&|`$(){}\[\]<>!#\\"'\s]/.test(bin)) {
-    throw new Error(`CLI binary path contains disallowed characters: ${bin}`);
-  }
-  // If absolute path, verify it exists
-  if (bin.startsWith('/') && !existsSync(bin)) {
-    throw new Error(`CLI binary not found at path: ${bin}`);
-  }
-}
-
-function runCli(bin: string, args: string[], stdin: string): Promise<CliResult> {
-  validateBinaryPath(bin);
-  return new Promise((resolvePromise, rejectPromise) => {
-    const child = spawn(bin, args, { stdio: ['pipe', 'pipe', 'pipe'] });
-    let stdout = '';
-    let stderr = '';
-    child.stdout.on('data', (d: Buffer) => {
-      stdout += d.toString('utf8');
-    });
-    child.stderr.on('data', (d: Buffer) => {
-      stderr += d.toString('utf8');
-    });
-    child.on('error', (err) => rejectPromise(err));
-    child.on('close', (code) => {
-      if (code === 0) {
-        resolvePromise({ stdout, stderr, exitCode: 0 });
-      } else {
-        rejectPromise(
-          new Error(`CLI ${bin} exited ${code ?? 'null'}: ${stderr || stdout || '(no output)'}`,
-          ),
-        );
-      }
-    });
-    child.stdin.write(stdin);
-    child.stdin.end();
-  });
 }
