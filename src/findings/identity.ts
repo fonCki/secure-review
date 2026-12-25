@@ -67,6 +67,11 @@ export class FindingRegistry {
     return id;
   }
 
+  /** Whether a finding with this identity has been seen earlier in the session. */
+  has(f: Finding): boolean {
+    return this.idsByFingerprint.has(findingFingerprint(f));
+  }
+
   /** Register every finding and return a parallel stableId array. */
   registerAll(findings: Finding[]): string[] {
     return findings.map((f) => this.register(f));

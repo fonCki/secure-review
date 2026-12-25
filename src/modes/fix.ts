@@ -1,16 +1,17 @@
 import { getAdapter } from '../adapters/factory.js';
 import type { Env, SecureReviewConfig } from '../config/schema.js';
-import { loadSkill, resolveSkillPath } from '../config/load.js';
+import { loadSkill, resolveSkillFile } from '../config/load.js';
 import { aggregate, severityBreakdown } from '../findings/aggregate.js';
 import { applyBaseline, type Baseline } from '../findings/baseline.js';
 import { diffFindings } from '../findings/diff.js';
-import { FindingRegistry } from '../findings/identity.js';
+import { FindingRegistry, findingFingerprint } from '../findings/identity.js';
 import type { Finding, SeverityBreakdown } from '../findings/schema.js';
 import { SEVERITY_ORDER } from '../findings/schema.js';
 import { evaluateGates } from '../gates/evaluate.js';
 import { runReviewer, type ReviewerRunOutput } from '../roles/reviewer.js';
 import { runWriter, type WriterRunOutput } from '../roles/writer.js';
 import { filterSastByPaths, runAllSast, type SastSummary } from '../sast/index.js';
+import { sastToolsLabel } from '../sast/label.js';
 import { normalizeFindingPaths, normalizeRelPath, readSourceTree, writeFileSafe } from '../util/files.js';
 import type { FileContent } from '../util/files.js';
 import { log } from '../util/logger.js';
@@ -219,7 +220,7 @@ export async function runFixMode(input: FixModeInput): Promise<FixModeOutput> {
     config.reviewers.map(async (r) => ({
       ref: r,
       adapter: getAdapter({ provider: r.provider, model: r.model }, env),
-      skill: await loadSkill(resolveSkillPath(r.skill, configDir)),
+      skill: await loadSkill(resolveSkillFile(r.skill, configDir)),
     })),
   );
   if (reviewerInstances.length === 0) throw new Error('At least one reviewer is required');
@@ -228,12 +229,34 @@ export async function runFixMode(input: FixModeInput): Promise<FixModeOutput> {
   const writer = {
     ref: config.writer,
     adapter: getAdapter({ provider: config.writer.provider, model: config.writer.model }, env),
-    skill: await loadSkill(resolveSkillPath(config.writer.skill, configDir)),
+    skill: await loadSkill(resolveSkillFile(config.writer.skill, configDir)),
   };
 
   // 1) INITIAL UNION SCAN — all readers in parallel + SAST.
   const initialFiles = await readSourceTree(root, 200_000, only);
-  const sastSpinner = spinner('Initial scan: SAST (semgrep + eslint + npm-audit)');
+  if (initialFiles.length === 0) {
+    // Nothing to read means nothing to review or fix: an empty directory, or
+    // a --since range that changed no source file. Do not bill a model for it.
+    log.warn('No source files to review — nothing to fix.');
+    const empty = severityBreakdown([]);
+    return {
+      initialFindings: [],
+      finalFindings: [],
+      initialBreakdown: empty,
+      finalBreakdown: empty,
+      iterations: [],
+      gateBlocked: false,
+      gateReasons: [],
+      filesChanged: [],
+      reviewStatus: 'ok',
+      failedReviewers: [],
+      succeededReviewers: [],
+      totalCostUSD: 0,
+      totalDurationMs: Date.now() - start,
+      baselineSuppressed: [],
+    };
+  }
+  const sastSpinner = spinner(`Initial scan: SAST (${sastToolsLabel(config.sast)})`);
   // Bug 9 (PR #3 audit): SAST tools have no native --since support, so we
   // run full-tree and post-filter to the incremental set. Without this,
   // SAST findings from outside the changed file set would (a) leak into
@@ -270,7 +293,7 @@ export async function runFixMode(input: FixModeInput): Promise<FixModeOutput> {
   initSpinner.succeed(`Initial scan complete: ${N} reader${N === 1 ? '' : 's'}`);
   for (const r of initialReviewerRuns) {
     log.info(
-      `  initial-scan ${r.reviewer}: ${r.error ? 'FAILED' : `${r.findings.length} findings`} ($${r.usage.costUSD.toFixed(3)}, ${(r.durationMs / 1000).toFixed(1)}s)`,
+      `  initial-scan ${r.reviewer}: ${r.error ? 'FAILED' : `${r.findings.length} finding${r.findings.length === 1 ? '' : 's'}`} ($${r.usage.costUSD.toFixed(3)}, ${(r.durationMs / 1000).toFixed(1)}s)`,
     );
   }
   const initialAggregated = aggregate([
@@ -408,14 +431,25 @@ export async function runFixMode(input: FixModeInput): Promise<FixModeOutput> {
       const findingsAfterAggregated = aggregate([...verifierRun.findings, ...sastAfterRun.findings]);
       const afterFiltered = applyBaseline(findingsAfterAggregated, baseline);
       collectSuppressed(afterFiltered.suppressed);
+      // Which of these did an earlier scan already report? Must be asked
+      // before `annotate` registers them.
+      const seenEarlier = fingerprintsSeenEarlier(registry, afterFiltered.kept);
       const staticFindingsAfter = registry.annotate(afterFiltered.kept);
 
       const findingsAfter = staticFindingsAfter;
-      const diff = diffFindings(findingsToFix, findingsAfter);
+      const rawDiff = diffFindings(findingsToFix, findingsAfter);
+      // The to-do list is one verifier's view, so a finding can drop off it
+      // without being fixed (that verifier missed it) and come back when the
+      // next verifier looks. That is an old finding re-reported, not something
+      // the writer introduced: it must not trip the regression gate or cause a
+      // rollback of an otherwise good fix.
+      const { introduced, reappeared } = splitIntroduced(rawDiff.introduced, seenEarlier);
+      const diff = { ...rawDiff, introduced };
       const newCritical = diff.introduced.filter((f) => f.severity === 'CRITICAL').length;
 
       log.info(
-        `  ${verifier.ref.name} sees ${findingsAfter.length} finding(s) post-fix · resolved ${diff.resolved.length} · introduced ${diff.introduced.length} (${newCritical} CRITICAL)`,
+        `  ${verifier.ref.name} sees ${findingsAfter.length} finding(s) post-fix · resolved ${diff.resolved.length} · introduced ${diff.introduced.length} (${newCritical} CRITICAL)` +
+          (reappeared.length > 0 ? ` · ${reappeared.length} re-reported from an earlier scan` : ''),
       );
 
       // Improvement 4: convergence detection — stop if findings grew 2 consecutive iters.
@@ -455,7 +489,8 @@ export async function runFixMode(input: FixModeInput): Promise<FixModeOutput> {
       // still apply to a divergent iteration that also tripped a gate.
       const decision = evaluateGates(
         {
-          beforeFindings: findingsToFix,
+          // Re-reported findings count as "already there" for the regression gates.
+          beforeFindings: [...findingsToFix, ...reappeared],
           afterFindings: findingsAfter,
           cumulativeCostUSD: totalCost,
           elapsedMs: Date.now() - start,
@@ -563,12 +598,16 @@ export async function runFixMode(input: FixModeInput): Promise<FixModeOutput> {
     ]);
     const combinedFiltered = applyBaseline(combinedAggregated, baseline);
     collectSuppressed(combinedFiltered.suppressed);
+    const seenBeforeFinal = fingerprintsSeenEarlier(registry, combinedFiltered.kept);
     const staticCombined = registry.annotate(combinedFiltered.kept);
     const combined = staticCombined;
     log.info(`Verification by ${verifiers.length} reviewer(s): ${combined.length} findings remaining`);
+    // All readers look again here, so findings the last verifier missed come
+    // back. Only findings no earlier scan reported count as newly introduced.
+    const knownAtFinal = combined.filter((f) => seenBeforeFinal.has(findingFingerprint(f)));
     const postFinalGate = evaluateGates(
       {
-        beforeFindings: currentFindings,
+        beforeFindings: [...currentFindings, ...knownAtFinal],
         afterFindings: combined,
         cumulativeCostUSD: totalCost,
         elapsedMs: Date.now() - start,
@@ -639,6 +678,32 @@ async function runFilteredSast(
   // unconditionally — its empty-set branch already returns drop-all.
   if (only) return filterSastByPaths(summary, only);
   return summary;
+}
+
+/** Fingerprints among `findings` that the registry already knew before this scan. */
+function fingerprintsSeenEarlier(registry: FindingRegistry, findings: Finding[]): Set<string> {
+  const seen = new Set<string>();
+  for (const f of findings) {
+    if (registry.has(f)) seen.add(findingFingerprint(f));
+  }
+  return seen;
+}
+
+/**
+ * Split findings that are absent from the writer's to-do list into the ones
+ * that are new to the whole session (`introduced`) and the ones an earlier
+ * scan had already reported (`reappeared`).
+ */
+export function splitIntroduced(
+  notOnTodoList: Finding[],
+  seenEarlier: Set<string>,
+): { introduced: Finding[]; reappeared: Finding[] } {
+  const introduced: Finding[] = [];
+  const reappeared: Finding[] = [];
+  for (const f of notOnTodoList) {
+    (seenEarlier.has(findingFingerprint(f)) ? reappeared : introduced).push(f);
+  }
+  return { introduced, reappeared };
 }
 
 function pickReviewer<T>(reviewers: T[], iteration: number, mode: SecureReviewConfig['fix']['mode']): T {
